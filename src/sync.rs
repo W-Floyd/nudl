@@ -19,7 +19,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use cap_std::{ambient_authority, fs::Dir};
 use tokio::{
     signal::ctrl_c,
     sync::{Semaphore, mpsc},
@@ -743,10 +742,8 @@ async fn run_job(
 
     let result = async {
         fs::create_dir_all(&out).with_context(|| format!("Failed to create {out:?}"))?;
-        let dir = Dir::open_ambient_dir(&out, ambient_authority())
-            .with_context(|| format!("Failed to open {out:?}"))?;
         let (downloader, mut rx) = Downloader::new(
-            dir,
+            out.clone(),
             client.clone(),
             (*car).clone(),
             fw,

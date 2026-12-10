@@ -28,6 +28,8 @@ To download the latest firmware for a vehicle, run:
 nudl download -b <brand> -m <model> -o <output directory>
 ```
 
+`<output directory>` should be the root directory of the USB drive (without any additional subdirectories). Note that the USB drive must be **formatted as exFAT**. Downloading to the local disk first and then copying the downloaded files to the USB drive later also works.
+
 If a model has multiple variants that share the same model ID (for example, HEV vs PHEV), `nudl download` will error and list the available firmware versions. Disambiguate by specifying the model name or exact firmware version shown by `nudl list`:
 
 ```bash
@@ -69,6 +71,42 @@ nudl verify -d <directory>
 Verification normally happens as part of the download process, but this command can be useful for verifying the integrity of the files after the firmware has been copied elsewhere (e.g. to a USB drive). The car itself also checks file integrity before installation.
 
 Verifying existing firmware does not require network access.
+
+## Tab completion
+
+Tab completion configs can be generated from nudl itself.
+
+#### bash
+
+Add to `~/.bashrc`:
+
+```bash
+eval "$(nudl completion -s bash)"
+```
+
+#### zsh
+
+Add to `~/.zshrc`:
+
+```bash
+eval "$(nudl completion -s zsh)"
+```
+
+#### fish
+
+Add to `~/.config/fish/config.fish`:
+
+```bash
+nudl completion -s fish | source
+```
+
+#### PowerShell
+
+Add to PowerShell's `profile.ps1` startup script:
+
+```powershell
+Invoke-Expression (& nudl completion -s powershell)
+```
 
 ## Building from source
 

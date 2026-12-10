@@ -3,6 +3,7 @@
 
 use std::{
     collections::VecDeque,
+    fs::Metadata,
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicBool},
@@ -10,13 +11,12 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use cap_std::fs::{Dir, Metadata, OpenOptions};
 use crc32fast::Hasher;
 use flate2::read::DeflateDecoder;
 use rawzip::{CompressionMethod, RECOMMENDED_BUFFER_SIZE, ZipArchive};
 use sha2::{Digest, Sha256};
 use tokio::{
-    fs::File,
+    fs::{self, File, OpenOptions},
     io::{AsyncSeekExt, AsyncWriteExt},
     sync::{Semaphore, mpsc},
     task::{self, JoinSet},
@@ -32,6 +32,7 @@ use zipunsplitlib::{
 use crate::{
     cancel::{CancelOnDrop, check_cancel},
     client::{self, CarInfo, FirmwareInfo, NuClient},
+    path::PathExt,
     progress::{THROTTLE_DELAY, ThrottledProgress},
     version::VersionInfo,
 };
@@ -43,8 +44,8 @@ const VERIFY_EXT: &str = concat!(env!("CARGO_PKG_NAME"), "_verify");
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 
 /// Delete a file, but don't error out if the path doesn't exist.
-fn delete_if_exists(directory: &Dir, path: &Path) -> Result<()> {
-    if let Err(e) = directory.remove_file(path)
+fn delete_if_exists(path: &Path) -> Result<()> {
+    if let Err(e) = std::fs::remove_file(path)
         && e.kind() != io::ErrorKind::NotFound
     {
         return Err(e).context(format!("Failed to delete file: {path:?}"));
@@ -53,8 +54,8 @@ fn delete_if_exists(directory: &Dir, path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn stat_if_exists(directory: &Dir, path: &Path) -> Result<Option<Metadata>> {
-    match directory.metadata(path) {
+fn stat_if_exists(path: &Path) -> Result<Option<Metadata>> {
+    match std::fs::metadata(path) {
         Ok(m) => Ok(Some(m)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("Failed to stat: {path:?}")),
@@ -119,25 +120,26 @@ struct Mover {
 impl Mover {
     /// Copy `rel` out of `directory` through `<dest>.part`, so an interruption
     /// never leaves a short file at the final name, then delete the source.
-    fn copy_out(&self, directory: &Dir, rel: &str) -> Result<()> {
-        let dst = self.dir.join(rel);
+    fn copy_out(&self, directory: &Path, rel: &str) -> Result<()> {
+        let src_path = directory.join_safe(rel)?;
+        let dst = self.dir.join_safe(rel)?;
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("Failed to create directory: {parent:?}"))?;
         }
-        let part = PathBuf::from(format!("{}.part", dst.display()));
+        let part = dst.with_added_extension("part");
 
-        let mut src = directory
-            .open(rel)
-            .with_context(|| format!("Failed to open file: {rel}"))?
-            .into_std();
+        let mut src = std::fs::File::open(&src_path)
+            .with_context(|| format!("Failed to open file: {src_path:?}"))?;
         let mut out = std::fs::File::create(&part)
             .with_context(|| format!("Failed to create file: {part:?}"))?;
 
         let mut hasher = Sha256::new();
         let mut buf = vec![0u8; 1 << 20];
         loop {
-            let n = src.read(&mut buf).with_context(|| format!("Failed to read: {rel}"))?;
+            let n = src
+                .read(&mut buf)
+                .with_context(|| format!("Failed to read: {src_path:?}"))?;
             if n == 0 {
                 break;
             }
@@ -149,9 +151,8 @@ impl Mover {
         drop(out);
 
         std::fs::rename(&part, &dst).with_context(|| format!("Failed to rename: {part:?}"))?;
-        directory
-            .remove_file(rel)
-            .with_context(|| format!("Failed to delete: {rel}"))?;
+        std::fs::remove_file(&src_path)
+            .with_context(|| format!("Failed to delete: {src_path:?}"))?;
 
         if let Some(log) = &self.hash_log {
             let hex: String = hasher
@@ -178,23 +179,20 @@ pub enum ProgressMessage {
     PostProcess(u64),
 }
 
-struct SubdirOpener {
-    dir: Arc<Dir>,
-    paths: Vec<PathBuf>,
-}
+struct SubdirOpener(Vec<PathBuf>);
 
 impl Opener for SubdirOpener {
     fn open_split(&mut self, index: usize) -> io::Result<std::fs::File> {
-        self.dir.open(&self.paths[index]).map(|f| f.into_std())
+        std::fs::File::open(&self.0[index])
     }
 
     fn num_splits(&self) -> usize {
-        self.paths.len()
+        self.0.len()
     }
 }
 
 pub struct Downloader {
-    directory: Arc<Dir>,
+    directory: PathBuf,
     client: Arc<NuClient>,
     write_version: bool,
     car: Arc<CarInfo>,
@@ -202,7 +200,7 @@ pub struct Downloader {
     concurrency: usize,
     retries: u8,
     keep_raw: bool,
-    present: Option<Arc<Dir>>,
+    present: Option<PathBuf>,
     move_to: Option<Arc<Mover>>,
     progress_tx: mpsc::Sender<ProgressMessage>,
 }
@@ -210,20 +208,20 @@ pub struct Downloader {
 impl Downloader {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        directory: Dir,
+        directory: PathBuf,
         client: Arc<NuClient>,
         car: CarInfo,
         firmware: FirmwareInfo,
         concurrency: usize,
         retries: u8,
         keep_raw: bool,
-        present: Option<Dir>,
+        present: Option<PathBuf>,
         move_to: Option<MoveConfig>,
     ) -> (Self, mpsc::Receiver<ProgressMessage>) {
         let (progress_tx, progress_rx) = mpsc::channel(2 * concurrency);
 
         let result = Self {
-            directory: Arc::new(directory),
+            directory,
             client,
             write_version: true,
             car: Arc::new(car),
@@ -231,7 +229,7 @@ impl Downloader {
             concurrency,
             retries,
             keep_raw,
-            present: present.map(Arc::new),
+            present,
             move_to: move_to.map(|m| {
                 Arc::new(Mover {
                     dir: m.dir,
@@ -246,18 +244,22 @@ impl Downloader {
     }
 
     /// Write version info file to [`CarInfo::id`]`.ver`.
-    pub fn write_version_file(directory: &Dir, car: &CarInfo, firmware: &FirmwareInfo) -> Result<()> {
-        let path = format!("{}.ver", car.id);
+    pub async fn write_version_file(
+        directory: &Path,
+        car: &CarInfo,
+        firmware: &FirmwareInfo,
+    ) -> Result<()> {
+        let path = directory.join_safe(format!("{}.ver", car.id))?;
         let info = VersionInfo::new(car, firmware);
 
-        directory
-            .write(&path, info.to_string())
-            .with_context(|| format!("Failed to write file: {path}"))
+        fs::write(&path, info.to_string())
+            .await
+            .with_context(|| format!("Failed to write file: {path:?}"))
     }
 
     fn compute_initial_state(
-        base_directory: &Dir,
-        present: Option<&Dir>,
+        base_directory: &Path,
+        present: Option<&Path>,
         firmware: &FirmwareInfo,
         cancel_signal: &AtomicBool,
     ) -> Result<InitialState> {
@@ -272,46 +274,44 @@ impl Downloader {
 
             let remain = &mut dl_remain[f_i];
 
-            if let Some(p) = present {
-                if p.metadata(&*file_info.path())
-                    .is_ok_and(|m| m.is_file() && m.len() == file_info.size)
-                {
-                    // Finished elsewhere (--present-in).
-                    dl_bytes += file_info.download_size();
-                    pp_bytes += file_info.size;
-                    continue;
-                }
+            if let Some(p) = present
+                && stat_if_exists(&p.join_safe(file_info.path())?)?
+                    .is_some_and(|m| m.is_file() && m.len() == file_info.size)
+            {
+                // Finished elsewhere (--present-in).
+                dl_bytes += file_info.download_size();
+                pp_bytes += file_info.size;
+                continue;
             }
 
-            let owned_directory: Dir;
+            let owned_directory: PathBuf;
             let directory = if let Some(name) = &file_info.directory {
-                match base_directory.open_dir(name) {
-                    Ok(d) => {
-                        owned_directory = d;
-                        &owned_directory
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                        // No output file or split exists.
-                        for dl_i in 0..file_info.download_count() {
-                            dl_tasks.push_back(DownloadParams {
-                                file_index: f_i,
-                                download_index: dl_i,
-                                start_offset: 0,
-                            });
+                let sub_directory = base_directory.join_safe(name)?;
+                let exists = std::fs::exists(&sub_directory)
+                    .with_context(|| format!("Failed to stat directory: {name}"))?;
 
-                            *remain += 1;
-                        }
-                        continue;
+                if !exists {
+                    // No output file or split exists.
+                    for dl_i in 0..file_info.download_count() {
+                        dl_tasks.push_back(DownloadParams {
+                            file_index: f_i,
+                            download_index: dl_i,
+                            start_offset: 0,
+                        });
+
+                        *remain += 1;
                     }
-                    Err(e) => {
-                        return Err(e).with_context(|| format!("Failed to open directory: {name}"));
-                    }
+                    continue;
                 }
+
+                owned_directory = sub_directory;
+                &owned_directory
             } else {
                 base_directory
             };
 
-            if stat_if_exists(directory, Path::new(&file_info.name))?.is_some() {
+            let path = directory.join_single(&file_info.name)?;
+            if stat_if_exists(&path)?.is_some() {
                 // Downloaded and post-processed.
                 dl_bytes += file_info.download_size();
                 pp_bytes += file_info.size;
@@ -331,24 +331,24 @@ impl Downloader {
                 check_cancel(cancel_signal)?;
 
                 // Completed raw download.
-                let path = file_info.download_name(dl_i);
-                if let Some(m) = stat_if_exists(directory, Path::new(&path))? {
+                let completed_path = directory.join_safe(file_info.download_name(dl_i))?;
+                if let Some(m) = stat_if_exists(&completed_path)? {
                     dl_bytes += m.len();
                     continue;
                 }
 
                 if !file_info.is_split() {
                     // Unverified, but completed raw download of unsplit file.
-                    let verify_path = format!("{path}.{VERIFY_EXT}");
-                    if let Some(m) = stat_if_exists(directory, Path::new(&verify_path))? {
+                    let verify_path = completed_path.with_added_extension(VERIFY_EXT);
+                    if let Some(m) = stat_if_exists(&verify_path)? {
                         dl_bytes += m.len();
                         continue;
                     }
                 }
 
                 // Incomplete raw download.
-                let download_path = format!("{path}.{DOWNLOAD_EXT}");
-                let download_size = stat_if_exists(directory, Path::new(&download_path))?
+                let download_path = completed_path.with_added_extension(DOWNLOAD_EXT);
+                let download_size = stat_if_exists(&download_path)?
                     .map(|m| m.len())
                     .unwrap_or_default();
 
@@ -439,7 +439,7 @@ impl Downloader {
     /// not idempotent.
     #[allow(clippy::too_many_arguments)]
     async fn download_raw(
-        base_directory: Arc<Dir>,
+        base_directory: PathBuf,
         client: Arc<NuClient>,
         firmware: Arc<FirmwareInfo>,
         file_index: usize,
@@ -449,47 +449,34 @@ impl Downloader {
         progress_tx: mpsc::Sender<ProgressMessage>,
     ) -> Result<()> {
         let file_info = &firmware.files[file_index];
-        let path = file_info.download_name(download_index);
-        let download_path = format!("{path}.{DOWNLOAD_EXT}");
+        let download_name = file_info.download_name(download_index);
 
         let directory = if let Some(name) = &file_info.directory {
-            task::spawn_blocking({
-                let name = name.clone();
+            let sub_directory = base_directory.join_safe(name)?;
 
-                move || {
-                    base_directory
-                        .create_dir_all(&name)
-                        .with_context(|| format!("Failed to create directory: {name}"))?;
+            fs::create_dir_all(&sub_directory)
+                .await
+                .with_context(|| format!("Failed to create directory: {sub_directory:?}"))?;
 
-                    base_directory
-                        .open_dir(&name)
-                        .map(Arc::new)
-                        .with_context(|| format!("Failed to open directory: {name}"))
-                }
-            })
-            .await??
+            sub_directory
         } else {
             base_directory
         };
 
-        let mut file = task::spawn_blocking({
-            let directory = directory.clone();
-            let download_path = download_path.clone();
+        let download_path = directory.join_single(format!("{download_name}.{DOWNLOAD_EXT}"))?;
 
-            move || {
-                directory.open_with(
-                    &download_path,
-                    OpenOptions::new().create(true).read(true).write(true),
-                )
-            }
-        })
-        .await?
-        .map(|f| File::from_std(f.into_std()))
-        .with_context(|| format!("Failed to open file: {download_path}"))?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&download_path)
+            .await
+            .with_context(|| format!("Failed to open file: {download_path:?}"))?;
 
         file.seek(SeekFrom::Start(start))
             .await
-            .with_context(|| format!("Failed to seek to {start}: {download_path}"))?;
+            .with_context(|| format!("Failed to seek to {start}: {download_path:?}"))?;
 
         for attempt in 0..=retries {
             let ret = Self::download_raw_to_file(
@@ -506,11 +493,11 @@ impl Downloader {
                 Ok(()) => break,
                 Err(e) if attempt == retries => {
                     return Err(e)
-                        .with_context(|| format!("Failed to download to: {download_path}"));
+                        .with_context(|| format!("Failed to download to: {download_path:?}"));
                 }
                 Err(e) => {
                     warn!(
-                        "[Attempt #{}/{}] Failed to download to: {download_path}: {e:#}",
+                        "[Attempt #{}/{}] Failed to download to: {download_path:?}: {e:#}",
                         attempt + 1,
                         u16::from(retries) + 1,
                     );
@@ -521,21 +508,25 @@ impl Downloader {
 
         drop(file);
 
-        let rename_path = if file_info.is_split() {
-            path
+        let target_name = if file_info.is_split() {
+            download_name
         } else {
-            format!("{path}.{VERIFY_EXT}")
+            format!("{download_name}.{VERIFY_EXT}")
         };
+        let target_path = directory.join_single(target_name)?;
 
-        task::block_in_place(|| directory.rename(&download_path, &directory, &rename_path))
-            .with_context(|| format!("Failed to move file: {download_path} -> {rename_path}"))?;
+        fs::rename(&download_path, &target_path)
+            .await
+            .with_context(|| {
+                format!("Failed to move file: {download_path:?} -> {target_path:?}")
+            })?;
 
         Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
     async fn download_task(
-        base_directory: Arc<Dir>,
+        base_directory: PathBuf,
         client: Arc<NuClient>,
         firmware: Arc<FirmwareInfo>,
         file_index: usize,
@@ -559,7 +550,7 @@ impl Downloader {
     }
 
     fn verify(
-        directory: &Dir,
+        directory: &Path,
         firmware: &FirmwareInfo,
         file_index: usize,
         progress_tx: mpsc::Sender<ProgressMessage>,
@@ -568,12 +559,11 @@ impl Downloader {
         let file_info = &firmware.files[file_index];
         assert!(!file_info.is_split(), "#{file_index} is a split file");
 
-        let path = file_info.download_name(0);
-        let verify_path = format!("{path}.{VERIFY_EXT}");
+        let download_name = file_info.download_name(0);
+        let verify_path = directory.join_single(format!("{download_name}.{VERIFY_EXT}"))?;
 
-        let mut file = directory
-            .open(&verify_path)
-            .with_context(|| format!("Failed to open file: {verify_path}"))?;
+        let mut file = std::fs::File::open(&verify_path)
+            .with_context(|| format!("Failed to open file: {verify_path:?}"))?;
 
         let mut hasher = Hasher::new();
         let mut buf = [0u8; 8192];
@@ -586,7 +576,7 @@ impl Downloader {
 
             let n = file
                 .read(&mut buf)
-                .with_context(|| format!("Failed to read file: {verify_path}"))?;
+                .with_context(|| format!("Failed to read file: {verify_path:?}"))?;
             if n == 0 {
                 break;
             }
@@ -609,15 +599,16 @@ impl Downloader {
 
         drop(file);
 
-        directory
-            .rename(&verify_path, directory, &file_info.name)
-            .with_context(|| format!("Failed to move file: {verify_path} -> {}", file_info.name))?;
+        let target_path = directory.join_single(&file_info.name)?;
+
+        std::fs::rename(&verify_path, &target_path)
+            .with_context(|| format!("Failed to move file: {verify_path:?} -> {target_path:?}"))?;
 
         Ok(())
     }
 
     fn extract(
-        directory: &Arc<Dir>,
+        directory: &Path,
         firmware: &FirmwareInfo,
         file_index: usize,
         progress_tx: mpsc::Sender<ProgressMessage>,
@@ -631,12 +622,15 @@ impl Downloader {
         // Instead, we'll create a copy-on-write virtual file that presents them
         // as a single concatenated file and then fix the file offsets in memory
         // so that it looks like a regular zip.
-        let opener = SubdirOpener {
-            dir: directory.clone(),
-            paths: (0..file_info.download_count())
-                .map(|i| PathBuf::from(file_info.download_name(i)))
-                .collect(),
-        };
+        let opener = SubdirOpener(
+            (0..file_info.download_count())
+                .map(|i| {
+                    directory
+                        .join_single(file_info.download_name(i))
+                        .map_err(|e| e.into())
+                })
+                .collect::<Result<_>>()?,
+        );
         let joined = JoinedFile::new(opener).context("Failed to add splits to joined view")?;
 
         let expected_size = file_info.download_size();
@@ -703,10 +697,9 @@ impl Downloader {
         };
         let mut reader = entry.verifying_reader(reader);
 
-        let extract_path = format!("{}.{EXTRACT_EXT}", file_info.name);
-        let mut file = directory
-            .create(&extract_path)
-            .with_context(|| format!("Failed to create file: {extract_path}"))?;
+        let extract_path = directory.join_single(format!("{}.{EXTRACT_EXT}", file_info.name))?;
+        let mut file = std::fs::File::create(&extract_path)
+            .with_context(|| format!("Failed to create file: {extract_path:?}"))?;
         let mut buf = [0u8; 8192];
 
         let mut progress =
@@ -723,7 +716,7 @@ impl Downloader {
             }
 
             file.write_all(&buf[..n])
-                .with_context(|| format!("Failed to write data: {extract_path}"))?;
+                .with_context(|| format!("Failed to write data: {extract_path:?}"))?;
 
             progress.update_blocking(n as u64)?;
         }
@@ -733,21 +726,20 @@ impl Downloader {
         check_cancel(cancel_signal)?;
 
         file.sync_all()
-            .with_context(|| format!("Failed to sync data: {extract_path}"))?;
+            .with_context(|| format!("Failed to sync data: {extract_path:?}"))?;
 
         drop(file);
 
-        directory
-            .rename(&extract_path, directory, &file_info.name)
-            .with_context(|| {
-                format!("Failed to move file: {extract_path} -> {}", file_info.name)
-            })?;
+        let target_path = directory.join_single(&file_info.name)?;
+
+        std::fs::rename(&extract_path, &target_path)
+            .with_context(|| format!("Failed to move file: {extract_path:?} -> {target_path:?}"))?;
 
         Ok(())
     }
 
     fn clean(
-        directory: &Dir,
+        directory: &Path,
         firmware: &FirmwareInfo,
         file_index: usize,
         keep_raw: bool,
@@ -760,9 +752,10 @@ impl Downloader {
             for i in 0..file_info.download_count() {
                 check_cancel(cancel_signal)?;
 
-                let path = file_info.download_name(i);
+                let download_name = file_info.download_name(i);
+                let path = directory.join_single(download_name)?;
 
-                delete_if_exists(directory, Path::new(&path))?;
+                delete_if_exists(&path)?;
             }
         }
 
@@ -770,7 +763,7 @@ impl Downloader {
     }
 
     async fn post_process(
-        base_directory: Arc<Dir>,
+        base_directory: PathBuf,
         firmware: Arc<FirmwareInfo>,
         file_index: usize,
         keep_raw: bool,
@@ -784,10 +777,7 @@ impl Downloader {
             let file_info = &firmware.files[file_index];
 
             let directory = if let Some(name) = &file_info.directory {
-                base_directory
-                    .open_dir(name)
-                    .map(Arc::new)
-                    .with_context(|| format!("Failed to open directory: {name}"))?
+                base_directory.join_safe(name)?
             } else {
                 base_directory
             };
@@ -820,7 +810,7 @@ impl Downloader {
     }
 
     async fn post_process_task(
-        base_directory: Arc<Dir>,
+        base_directory: PathBuf,
         firmware: Arc<FirmwareInfo>,
         file_index: usize,
         keep_raw: bool,
@@ -839,7 +829,7 @@ impl Downloader {
         TaskResult::PostProcess((file_index, result))
     }
 
-    async fn move_file(directory: Arc<Dir>, mover: Arc<Mover>, rel: String) -> Result<()> {
+    async fn move_file(directory: PathBuf, mover: Arc<Mover>, rel: String) -> Result<()> {
         let permit = mover.permits.acquire().await?;
         let m = mover.clone();
         let result = task::spawn_blocking(move || m.copy_out(&directory, &rel)).await?;
@@ -848,7 +838,7 @@ impl Downloader {
         result
     }
 
-    async fn move_task(directory: Arc<Dir>, mover: Arc<Mover>, rel: String) -> TaskResult {
+    async fn move_task(directory: PathBuf, mover: Arc<Mover>, rel: String) -> TaskResult {
         TaskResult::Move(Self::move_file(directory, mover, rel).await)
     }
 
@@ -860,17 +850,8 @@ impl Downloader {
     }
 
     pub async fn download(&self) -> Result<()> {
-        // Write version info file. This is not cancellable because it's a
-        // single write operation.
         if self.write_version {
-            task::spawn_blocking({
-                let directory = self.directory.clone();
-                let car = self.car.clone();
-                let firmware = self.firmware.clone();
-
-                move || Self::write_version_file(&directory, &car, &firmware)
-            })
-            .await??;
+            Self::write_version_file(&self.directory, &self.car, &self.firmware).await?;
         }
 
         let mut state = {
@@ -1006,7 +987,7 @@ impl Downloader {
         if let Some(mover) = &self.move_to {
             for file in &self.firmware.files {
                 let rel = file.path();
-                if self.directory.metadata(&rel).is_ok() {
+                if stat_if_exists(&self.directory.join_safe(&rel)?)?.is_some() {
                     Self::move_file(self.directory.clone(), mover.clone(), rel).await?;
                 }
             }

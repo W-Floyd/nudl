@@ -7,6 +7,19 @@
     to update the actual links at the bottom of the file.
 -->
 
+### Version 1.4.0
+
+* Add success message to `nudl download` and `nudl verify` ([Issue #78])
+* Update dependencies ([PR #79])
+* Remove cap-std dependency ([PR #80])
+
+### Version 1.3.0
+
+* Switch from clap to winnow-args for command line argument parsing ([PR #74])
+  * Reduces executable size by 4% to 6%, depending on platform.
+* Add support for tab completion of commands ([PR #75])
+* Update dependencies ([PR #73], [PR #76])
+
 ### Version 1.2.0
 
 * Add additional usage information to the footer of `--help` output ([PR #67])
@@ -145,6 +158,7 @@
 [Issue #45]: https://github.com/chenxiaolong/nudl/issues/45
 [Issue #50]: https://github.com/chenxiaolong/nudl/issues/50
 [Issue #68]: https://github.com/chenxiaolong/nudl/issues/68
+[Issue #78]: https://github.com/chenxiaolong/nudl/issues/78
 [PR #1]: https://github.com/chenxiaolong/nudl/pull/1
 [PR #2]: https://github.com/chenxiaolong/nudl/pull/2
 [PR #3]: https://github.com/chenxiaolong/nudl/pull/3
@@ -186,3 +200,9 @@
 [PR #67]: https://github.com/chenxiaolong/nudl/pull/67
 [PR #69]: https://github.com/chenxiaolong/nudl/pull/69
 [PR #70]: https://github.com/chenxiaolong/nudl/pull/70
+[PR #73]: https://github.com/chenxiaolong/nudl/pull/73
+[PR #74]: https://github.com/chenxiaolong/nudl/pull/74
+[PR #75]: https://github.com/chenxiaolong/nudl/pull/75
+[PR #76]: https://github.com/chenxiaolong/nudl/pull/76
+[PR #79]: https://github.com/chenxiaolong/nudl/pull/79
+[PR #80]: https://github.com/chenxiaolong/nudl/pull/80

@@ -15,6 +15,7 @@ mod mobis;
 mod model;
 mod notices;
 mod opensource;
+mod path;
 mod progress;
 #[cfg(unix)]
 mod relink;
@@ -23,25 +24,25 @@ mod verify;
 mod version;
 
 use std::{
+    env,
     fmt::{self, Display, Write as _},
     io::{self, IsTerminal, Write},
     sync::Arc,
     time::Duration,
 };
 
-use anyhow::{Context, Result, anyhow, bail};
-use cap_std::{ambient_authority, fs::Dir};
-use clap::Parser;
+use anyhow::{Context, Result, bail};
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 
-use tokio::signal::ctrl_c;
+use tokio::{fs, signal::ctrl_c};
 use tracing::debug;
 use unicode_width::UnicodeWidthStr;
+use winnow_args::Args;
 
 use crate::{
     cli::{
-        Brand, Cli, Command, DownloadCli, ListCli, MobisCli, NetworkGroup, NoticesCli, OpensourceCli,
-        OutputFormat, VerifyCli, default_cache_dir,
+        Brand, Cli, Command, CompletionCli, DownloadCli, ListCli, MobisCli, NetworkGroup,
+        NoticesCli, OpensourceCli, OutputFormat, VerifyCli, default_cache_dir,
     },
     client::{Cache, CarInfo, NuClient, NuClientBuilder},
     download::{Downloader, MoveConfig},
@@ -159,6 +160,12 @@ impl fmt::Display for Selector {
             Self::Version(v) => write!(f, "-v {v}"),
         }
     }
+}
+
+fn completion_main(cli: &CompletionCli) -> Result<()> {
+    print!("{}", Cli::completion_script(cli.shell));
+
+    Ok(())
 }
 
 async fn list_subcommand(cli: &ListCli) -> Result<()> {
@@ -314,11 +321,9 @@ async fn download_subcommand(cli: &DownloadCli, bars: MultiProgress) -> Result<(
         println!("    Size: {} bytes", file.size);
     }
 
-    let authority = ambient_authority();
-    Dir::create_ambient_dir_all(&cli.output, authority)
+    fs::create_dir_all(&cli.output)
+        .await
         .with_context(|| format!("Failed to create directory: {:?}", cli.output))?;
-    let directory = Dir::open_ambient_dir(&cli.output, authority)
-        .with_context(|| format!("Failed to open directory: {:?}", cli.output))?;
 
     if !cli.link_from.is_empty() {
         let index = link::index(&cli.link_from, cli.link_min_size, None)?;
@@ -327,15 +332,8 @@ async fn download_subcommand(cli: &DownloadCli, bars: MultiProgress) -> Result<(
     }
 
     if cli.manifest_only {
-        return Downloader::write_version_file(&directory, car, &firmware);
+        return Downloader::write_version_file(&cli.output, car, &firmware).await;
     }
-
-    let present = cli
-        .present_in
-        .as_ref()
-        .map(|p| Dir::open_ambient_dir(p, authority))
-        .transpose()
-        .with_context(|| format!("Failed to open directory: {:?}", cli.present_in))?;
 
     // The progress will be misreported if files are modified by external
     // processes. Solving this requires sending HEAD requests for each split and
@@ -355,14 +353,14 @@ async fn download_subcommand(cli: &DownloadCli, bars: MultiProgress) -> Result<(
     p_pp.set_style(progress_style());
 
     let (downloader, mut p_rx) = Downloader::new(
-        directory,
+        cli.output.clone(),
         Arc::new(client),
         car.clone(),
         firmware,
         cli.concurrency.0.into(),
         cli.retries,
         cli.keep_raw,
-        present,
+        cli.present_in.clone(),
         cli.move_to.clone().map(|dir| MoveConfig {
             dir,
             hash_log: cli.hash_log.clone(),
@@ -410,14 +408,12 @@ async fn download_subcommand(cli: &DownloadCli, bars: MultiProgress) -> Result<(
         }
     }
 
+    println!("Successfully downloaded firmware: {:?}", cli.output);
+
     Ok(())
 }
 
 async fn verify_subcommand(cli: &VerifyCli, bars: MultiProgress) -> Result<()> {
-    let authority = ambient_authority();
-    let directory = Dir::open_ambient_dir(&cli.directory, authority)
-        .with_context(|| format!("Failed to open directory: {:?}", cli.directory))?;
-
     let mut osc94 = Osc94Printer::new();
     osc94.update(Osc94::Indeterminate);
 
@@ -425,7 +421,7 @@ async fn verify_subcommand(cli: &VerifyCli, bars: MultiProgress) -> Result<()> {
     p_verify.set_prefix("Verify");
     p_verify.set_style(progress_style());
 
-    let (verifier, mut p_rx) = Verifier::new(directory, cli.concurrency.0.into());
+    let (verifier, mut p_rx) = Verifier::new(cli.directory.clone(), cli.concurrency.0.into());
     let handle = verifier.verify();
     tokio::pin!(handle);
 
@@ -460,6 +456,8 @@ async fn verify_subcommand(cli: &VerifyCli, bars: MultiProgress) -> Result<()> {
             }
         }
     }
+
+    println!("Successfully verified firmware: {:?}", cli.directory);
 
     Ok(())
 }
@@ -521,6 +519,13 @@ async fn notices_subcommand(cli: &NoticesCli) -> Result<()> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let args = env::args_os().skip(1).collect::<Vec<_>>();
+
+    if let Some(answer) = Cli::completion_request(&args) {
+        print!("{answer}");
+        return Ok(());
+    }
+
     let cli = Cli::parse();
     let bars = MultiProgress::new();
     let stderr = ProgressSuspendingStderr::new(bars.clone());
@@ -533,11 +538,8 @@ async fn main() -> Result<()> {
 
     debug!("Arguments: {cli:#?}");
 
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .map_err(|_| anyhow!("Failed to set up ring as rustls crypto provider"))?;
-
     match &cli.command {
+        Command::Completion(c) => completion_main(c),
         Command::List(c) => list_subcommand(c).await,
         Command::Download(c) => download_subcommand(c, bars).await,
         Command::Verify(c) => verify_subcommand(c, bars).await,
