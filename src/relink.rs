@@ -151,7 +151,7 @@ pub fn run(cli: &RelinkCli) -> Result<()> {
     // Relinking an archive while a sync writes it would race; share the sync lock.
     let _lock = sync::lock(&root)?;
 
-    let vers = link::find_ver_files(&[root.clone()], Some(4))
+    let vers = link::find_ver_files(std::slice::from_ref(&root), Some(4))
         .with_context(|| format!("Failed to scan {root:?}"))?;
 
     // Group every file of every finished version by (CRC32, size).

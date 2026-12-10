@@ -237,8 +237,7 @@ async fn make_plan(cli: &SyncCli, root: &Path) -> Result<Plan> {
     let mut links = vec![];
     let (mut listed, mut to_download, mut to_link) = (0u64, 0u64, 0u64);
 
-    for ti in 0..targets.len() {
-        let t = &targets[ti];
+    for (ti, t) in targets.iter_mut().enumerate() {
         let mut small: Vec<(usize, Key)> = vec![];
         let mut remaining = 0;
 
@@ -306,7 +305,7 @@ async fn make_plan(cli: &SyncCli, root: &Path) -> Result<Plan> {
                 name: format!("b-{}", sanitize(&t.label)),
             });
         }
-        targets[ti].remaining = remaining;
+        t.remaining = remaining;
     }
 
     Ok(Plan {
