@@ -151,6 +151,22 @@ pub struct NetworkGroup {
     #[arg(long, value_name = "URL", env = "NUDL_PROXY", delimiter = ',')]
     pub proxy: Vec<String>,
 
+    /// Sign car list requests in as this user, instead of anonymously.
+    ///
+    /// Untested: no account has been tried, so whether one is offered more firmware
+    /// (upstream guesses dealer or technician accounts might be) is unknown.
+    #[arg(long, value_name = "NAME", env = "NUDL_USER", requires = "password")]
+    pub user: Option<String>,
+
+    /// Password for `--user`. Prefer NUDL_PASSWORD, which stays out of `ps`.
+    #[arg(long, value_name = "PASSWORD", env = "NUDL_PASSWORD", requires = "user")]
+    pub password: Option<String>,
+
+    /// User type sent with car list requests. The app sends `U`, signed in or not;
+    /// other values are unknown.
+    #[arg(long, value_name = "TYPE", default = "U")]
+    pub user_type: String,
+
     /// Seconds a cached car list stays valid. 0 refreshes it.
     #[arg(long, value_name = "SECONDS", default = "21600")]
     pub cache_ttl_list: u64,

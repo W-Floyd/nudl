@@ -44,7 +44,7 @@ use crate::{
         Brand, Cli, Command, CompletionCli, DownloadCli, ListCli, MobisCli, NetworkGroup,
         NoticesCli, OpensourceCli, OutputFormat, VerifyCli, default_cache_dir,
     },
-    client::{Cache, CarInfo, NuClient, NuClientBuilder},
+    client::{Cache, CarInfo, Credentials, NuClient, NuClientBuilder},
     download::{Downloader, MoveConfig},
     progress::{Osc94, Osc94Printer, ProgressSuspendingStderr, SpeedTracker, progress_percentage},
     verify::Verifier,
@@ -73,6 +73,10 @@ fn build_client(network: &NetworkGroup, proxies: Vec<String>) -> Result<NuClient
     Ok(NuClientBuilder::new()
         .ignore_tls_validation(network.ignore_tls_validation)
         .proxies(proxies)
+        .credentials(network.user.clone().zip(network.password.clone()).map(
+            |(user, password)| Credentials { user, password },
+        ))
+        .user_type(network.user_type.clone())
         .cache(cache_dir.map(|dir| Cache {
             dir,
             list_ttl: Duration::from_secs(network.cache_ttl_list),

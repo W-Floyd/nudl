@@ -576,12 +576,21 @@ impl Cache {
     }
 }
 
+/// An account to sign car list requests in with.
+#[derive(Clone)]
+pub struct Credentials {
+    pub user: String,
+    pub password: String,
+}
+
 /// Builder type for [`NuClient`].
 #[derive(Clone)]
 pub struct NuClientBuilder {
     ignore_tls_validation: bool,
     cache: Option<Cache>,
     proxies: Vec<String>,
+    credentials: Option<Credentials>,
+    user_type: String,
 }
 
 impl NuClientBuilder {
@@ -590,7 +599,21 @@ impl NuClientBuilder {
             ignore_tls_validation: false,
             cache: None,
             proxies: vec![],
+            credentials: None,
+            user_type: "U".to_owned(),
         }
+    }
+
+    /// Sign car list requests in with this account. Anonymous when `None`.
+    pub fn credentials(mut self, value: Option<Credentials>) -> Self {
+        self.credentials = value;
+        self
+    }
+
+    /// User type sent with car list requests.
+    pub fn user_type(mut self, value: String) -> Self {
+        self.user_type = value;
+        self
     }
 
     /// Send requests through these proxies (`http://`, `https://`, `socks5://` or
@@ -626,9 +649,11 @@ pub struct NuClient {
     clients: Vec<Client>,
     cache: Option<Cache>,
     /// Added to car list cache keys by a client bound to one proxy, since proxies in
-    /// different countries can be offered different lists. A hash, so credentials in
-    /// the URL never reach the cache directory.
+    /// different countries can be offered different lists, and by one signed in, which
+    /// may be offered more. Hashes, so no credentials reach the cache directory.
     list_tag: String,
+    credentials: Option<Credentials>,
+    user_type: String,
 }
 
 /// Where the next request goes among the proxies. Shared by every client in the
@@ -670,15 +695,23 @@ impl NuClient {
                 .collect::<Result<_>>()?
         };
 
-        let list_tag = match options.proxies.as_slice() {
+        let mut list_tag = match options.proxies.as_slice() {
             [p] => format!("-p{:08x}", crc32fast::hash(p.as_bytes())),
             _ => String::new(),
         };
+        if let Some(c) = &options.credentials {
+            let who = format!("{}\0{}", options.user_type, c.user);
+            list_tag += &format!("-u{:08x}", crc32fast::hash(who.as_bytes()));
+        } else if options.user_type != "U" {
+            list_tag += &format!("-t{:08x}", crc32fast::hash(options.user_type.as_bytes()));
+        }
 
         Ok(Self {
             clients,
             cache: options.cache.clone(),
             list_tag,
+            credentials: options.credentials.clone(),
+            user_type: options.user_type.clone(),
         })
     }
 
@@ -808,17 +841,19 @@ impl NuClient {
     pub async fn get_cars_raw(&self, region: &str, guid: &str, brand: &str) -> Result<CarListData> {
         let url = format!("{}/car/list", base_url(region));
 
-        // Only anonymous requests are supported at the moment. There is not
-        // really a benefit to using authenticated requests as an end user.
-        // Dealer/technician credentials may potentially provide access for more
-        // firmware, but that is just a guess.
+        // Encoded like the Authorization header. Untested against a real account.
+        let encrypt = |s: &str| STANDARD.encode(crypto::encrypt(s.as_bytes()));
+        let (user_id, user_pw) = match &self.credentials {
+            Some(c) => (encrypt(&c.user), encrypt(&c.password)),
+            None => (String::new(), String::new()),
+        };
         let request_json = CarListRequest {
             brand: brand.to_owned(),
             guid: guid.to_owned(),
             region: region.to_owned(),
-            user_id: "".to_owned(),
-            user_pw: "".to_owned(),
-            user_type: "U".to_owned(),
+            user_id,
+            user_pw,
+            user_type: self.user_type.clone(),
         };
 
         let authorization = Authorization::new();
