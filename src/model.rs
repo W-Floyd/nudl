@@ -202,6 +202,14 @@ pub struct ResponseData<D> {
     pub resp_msg: String,
 }
 
+/// Just the status of an API response, for a failure that carries no `data`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResponseStatus {
+    pub resp_code: String,
+    pub resp_msg: String,
+}
+
 impl<D> ResponseData<D> {
     /// Return error if [`Self::resp_code`] does not represent a successful
     /// response.

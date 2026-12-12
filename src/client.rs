@@ -643,6 +643,25 @@ impl NuClientBuilder {
     }
 }
 
+/// Decodes an API response's data. A failure reported with no `data` (such as a
+/// rejected sign-in) yields its status, not a decode error.
+fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    let json: ResponseData<T> = match serde_json::from_slice(bytes) {
+        Ok(json) => json,
+        Err(e) => {
+            return Err(match serde_json::from_slice::<model::ResponseStatus>(bytes) {
+                Ok(s) if s.resp_code.parse::<u16>() != Ok(0) => {
+                    model::Error::BadResponse(s.resp_code, s.resp_msg).into()
+                }
+                _ => e.into(),
+            });
+        }
+    };
+    json.error_for_status()?;
+
+    Ok(json.data)
+}
+
 /// Client for interacting with the NU service.
 pub struct NuClient {
     /// One client per proxy, or a single direct client.
@@ -732,7 +751,7 @@ impl NuClient {
         manifest: bool,
     ) -> Result<T> {
         let Some(cache) = &self.cache else {
-            return Self::exec(request).await;
+            return Ok(Self::fetch(request).await?.0);
         };
         let ttl = if manifest {
             cache.manifest_ttl
@@ -748,6 +767,16 @@ impl NuClient {
             return Ok(json.data);
         }
 
+        let (data, bytes) = Self::fetch(request).await?;
+        cache.write(key, &bytes);
+
+        Ok(data)
+    }
+
+    /// Sends `request` and decodes its data, keeping the raw body. A failure
+    /// reported with no `data` (such as a rejected sign-in) yields its status,
+    /// not a decode error.
+    async fn fetch<T: Debug + DeserializeOwned>(request: RequestBuilder) -> Result<(T, Bytes)> {
         let response = request
             .header(header::USER_AGENT, USER_AGENT)
             .send()
@@ -755,12 +784,8 @@ impl NuClient {
             .error_for_status()?;
 
         let bytes = response.bytes().await?;
-        let json: ResponseData<T> = serde_json::from_slice(&bytes)?;
-        json.error_for_status()?;
 
-        cache.write(key, &bytes);
-
-        Ok(json.data)
+        Ok((decode(&bytes)?, bytes))
     }
 
     /// Whether a fresh car list is cached, in which case neither region
@@ -978,6 +1003,28 @@ mod tests {
     use jiff::civil::date;
 
     use super::*;
+
+    #[test]
+    fn test_decode() {
+        let cases = [
+            (r#"{"data":{"guid":"g"},"respCode":"0000","respMsg":"success"}"#, Ok("g")),
+            (r#"{"respCode":"1001","respMsg":"bad login"}"#, Err("1001")),
+            (r#"{"data":{"guid":"g"},"respCode":"9999","respMsg":"no"}"#, Err("9999")),
+            // Success without data is malformed, not a status to report.
+            (r#"{"respCode":"0000","respMsg":"success"}"#, Err("json")),
+            ("not json", Err("json")),
+        ];
+
+        for (body, want) in cases {
+            let got = match decode::<GuidData>(body.as_bytes()) {
+                Ok(d) => Ok(d.guid),
+                Err(Error::Model(model::Error::BadResponse(code, _))) => Err(code),
+                Err(Error::Json(_)) => Err("json".to_owned()),
+                Err(e) => panic!("{body}: unexpected error {e}"),
+            };
+            assert_eq!(got, want.map(str::to_owned).map_err(str::to_owned), "{body}");
+        }
+    }
 
     #[test]
     fn test_authorization() {
