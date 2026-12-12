@@ -124,7 +124,7 @@ impl FirmwareSelectorGroup {
     }
 }
 
-#[derive(Debug, Args)]
+#[derive(Clone, Debug, Args)]
 pub struct NetworkGroup {
     /// Ignore TLS certificate validation for HTTPS connections.
     #[arg(long)]
@@ -145,6 +145,8 @@ pub struct NetworkGroup {
     ///
     /// May be repeated (or comma-separated in NUDL_PROXY); requests then rotate
     /// through the proxies, which spreads a download's connections across them.
+    /// `sync` instead lists through every proxy, since each country is offered its
+    /// own firmware, and fetches a version only through the proxies that list it.
     /// Credentials in the URL are never logged.
     #[arg(long, value_name = "URL", env = "NUDL_PROXY", delimiter = ',')]
     pub proxy: Vec<String>,

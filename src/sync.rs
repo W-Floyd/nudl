@@ -8,7 +8,7 @@
 //! version that shares a file with one in flight.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -43,6 +43,8 @@ const GIB: u64 = 1 << 30;
 const VERSION_DEPTH: usize = 4;
 
 type Key = (u32, u64);
+/// A set of routes (proxies, or the one direct route), one bit each.
+type Routes = u64;
 
 fn brand_dir(brand: Brand) -> String {
     format!("{brand:?}").to_lowercase()
@@ -54,6 +56,8 @@ struct Target {
     car: Arc<CarInfo>,
     fw: Arc<FirmwareInfo>,
     dest: PathBuf,
+    /// Routes that listed this version; only they fetch its files.
+    routes: Routes,
     /// Files not yet in place.
     remaining: usize,
     /// Whether `<id>.ver` is on disk.
@@ -87,6 +91,8 @@ struct Job {
     need: u64,
     /// Name of the staging directory, stable across runs so a resume finds it.
     name: String,
+    /// The owner's routes: the ones that can fetch it.
+    routes: Routes,
 }
 
 struct Plan {
@@ -98,6 +104,33 @@ struct Plan {
     to_download: u64,
     to_link: u64,
     complete_targets: usize,
+    /// Versions to do that only some routes listed.
+    partial_targets: usize,
+}
+
+/// A car with a version not yet complete, as one or more routes listed it.
+struct Pending {
+    brand: Brand,
+    region: String,
+    car: CarInfo,
+    /// The first route to list it, which fetches its manifest: the download code
+    /// came from that route's list.
+    route: usize,
+    routes: Routes,
+}
+
+/// Every proxy as its own route, or the direct one when there are none. Each lists
+/// on its own, since the server offers each country its own firmware (a Korean exit
+/// gets newer Korean firmware than the rest).
+fn routes(cli: &SyncCli) -> Result<Vec<Vec<String>>> {
+    if cli.network.proxy.len() > Routes::BITS as usize {
+        bail!("At most {} proxies are supported", Routes::BITS);
+    }
+    if cli.network.proxy.is_empty() {
+        return Ok(vec![vec![]]);
+    }
+
+    Ok(cli.network.proxy.iter().map(|p| vec![p.clone()]).collect())
 }
 
 fn is_no_data(e: &anyhow::Error) -> bool {
@@ -140,49 +173,101 @@ async fn make_plan(cli: &SyncCli, root: &Path) -> Result<Plan> {
     };
     debug!("Archive index: {} files", index.len());
 
+    let routes = routes(cli)?;
+    let all_routes: Routes = Routes::MAX >> (Routes::BITS as usize - routes.len());
+    let network = Arc::new(cli.network.clone());
+
     // Cars with at least one version not yet complete. Cars that are entirely
     // complete never need a manifest, so count their versions here.
-    let mut pending: Vec<(Brand, String, CarInfo)> = vec![];
+    let mut pending: Vec<Pending> = vec![];
     let mut settled_versions = 0;
     for &brand in &brands {
         for region in &regions {
             eprint!("\rlisting {} {region}   ", brand_dir(brand));
-            let (client, region, guid) =
-                match prepare_client(brand, Some(region), &cli.network).await {
-                    Ok(v) => v,
-                    Err(e) if is_no_data(&e) => continue,
-                    Err(e) => return Err(e),
-                };
-            let cars = client
-                .get_cars(&region, &guid, brand.as_code_str())
-                .await?;
-
-            for car in cars {
-                if !cli.model.is_empty() && !cli.model.contains(&car.id) {
-                    continue;
+            let mut set = JoinSet::new();
+            for (ri, route) in routes.iter().enumerate() {
+                let (network, route, region) = (network.clone(), route.clone(), region.clone());
+                set.spawn(async move {
+                    let r = async {
+                        let (client, region, guid) =
+                            prepare_client(brand, Some(&region), &network, route).await?;
+                        let cars = client.get_cars(&region, &guid, brand.as_code_str()).await?;
+                        anyhow::Ok((region, cars))
+                    }
+                    .await;
+                    (ri, r)
+                });
+            }
+            let mut lists = vec![];
+            let mut err = None;
+            while let Some(r) = set.join_next().await {
+                match r? {
+                    (ri, Ok(list)) => lists.push((ri, list)),
+                    (_, Err(e)) if is_no_data(&e) => {}
+                    // One proxy down mustn't stop the rest; what only it lists waits
+                    // for the next run.
+                    (ri, Err(e)) => {
+                        warn!("Listing {} {region} through route {ri}: {e:#}", brand_dir(brand));
+                        err = Some(e);
+                    }
                 }
-                let dest = root.join(brand_dir(brand)).join(&region).join(&car.id);
-                if car
-                    .versions
-                    .iter()
-                    .any(|v| !dest.join(v).join(".complete").exists())
-                {
-                    pending.push((brand, region.clone(), car));
-                } else {
-                    settled_versions += car.versions.len();
+            }
+            if lists.is_empty()
+                && let Some(e) = err
+            {
+                return Err(e);
+            }
+            // Route order, so the manifest goes through the first route to list a car.
+            lists.sort_by_key(|(ri, _)| *ri);
+
+            // (id, versions) -> index into `pending`, or None when complete.
+            let mut seen: HashMap<(String, Vec<String>), Option<usize>> = HashMap::new();
+            for (ri, (region, cars)) in lists {
+                for car in cars {
+                    if !cli.model.is_empty() && !cli.model.contains(&car.id) {
+                        continue;
+                    }
+                    let key = (car.id.clone(), car.versions.clone());
+                    if let Some(entry) = seen.get(&key) {
+                        if let Some(i) = *entry {
+                            pending[i].routes |= 1 << ri;
+                        }
+                        continue;
+                    }
+                    let dest = root.join(brand_dir(brand)).join(&region).join(&car.id);
+                    if car
+                        .versions
+                        .iter()
+                        .any(|v| !dest.join(v).join(".complete").exists())
+                    {
+                        seen.insert(key, Some(pending.len()));
+                        pending.push(Pending {
+                            brand,
+                            region: region.clone(),
+                            car,
+                            route: ri,
+                            routes: 1 << ri,
+                        });
+                    } else {
+                        seen.insert(key, None);
+                        settled_versions += car.versions.len();
+                    }
                 }
             }
         }
     }
     eprintln!("\r{:40}", "");
 
-    // Manifests, a few at a time; one client rotating over the proxies.
-    let client = Arc::new(build_client(&cli.network, cli.network.proxy.clone())?);
+    // Manifests, a few at a time, each through the route whose list it came from.
+    let clients = routes
+        .iter()
+        .map(|r| Ok(Arc::new(build_client(&cli.network, r.clone())?)))
+        .collect::<Result<Vec<_>>>()?;
     let permits = Arc::new(Semaphore::new(cli.plan_jobs.max(1)));
     let mut set = JoinSet::new();
-    for (i, (_, region, car)) in pending.iter().enumerate() {
-        let (client, permits) = (client.clone(), permits.clone());
-        let (region, car) = (region.clone(), car.clone());
+    for (i, p) in pending.iter().enumerate() {
+        let (client, permits) = (clients[p.route].clone(), permits.clone());
+        let (region, car) = (p.region.clone(), p.car.clone());
         set.spawn(async move {
             let _permit = permits.acquire().await?;
             let fw = client.get_firmware_info(&region, &car).await;
@@ -195,7 +280,7 @@ async fn make_plan(cli: &SyncCli, root: &Path) -> Result<Plan> {
     while let Some(r) = set.join_next().await {
         let (i, fw) = r??;
         firmware[i] = Some(Arc::new(
-            fw.with_context(|| format!("Failed to get manifest for {}", pending[i].2.id))?,
+            fw.with_context(|| format!("Failed to get manifest for {}", pending[i].car.id))?,
         ));
         done += 1;
         if done % 25 == 0 || done == pending.len() {
@@ -207,29 +292,36 @@ async fn make_plan(cli: &SyncCli, root: &Path) -> Result<Plan> {
     // Targets, then what each of their files needs.
     let mut targets: Vec<Target> = vec![];
     let mut complete_targets = settled_versions;
-    for ((brand, region, car), fw) in pending.iter().zip(&firmware) {
+    // Routes listing overlapping version sets name some versions twice.
+    let mut dests: HashSet<PathBuf> = HashSet::new();
+    for (p, fw) in pending.iter().zip(&firmware) {
         let fw = fw.clone().expect("fetched above");
-        let car = Arc::new(car.clone());
+        let car = Arc::new(p.car.clone());
         for version in &car.versions {
             let dest = root
-                .join(brand_dir(*brand))
-                .join(region)
+                .join(brand_dir(p.brand))
+                .join(&p.region)
                 .join(&car.id)
                 .join(version);
             if dest.join(".complete").exists() {
                 complete_targets += 1;
                 continue;
             }
+            if !dests.insert(dest.clone()) {
+                continue;
+            }
             targets.push(Target {
-                label: format!("{} {region} {} {version}", brand_dir(*brand), car.id),
+                label: format!("{} {} {} {version}", brand_dir(p.brand), p.region, car.id),
                 car: car.clone(),
                 fw: fw.clone(),
                 dest,
+                routes: p.routes,
                 remaining: 0,
                 ver_written: false,
             });
         }
     }
+    let partial_targets = targets.iter().filter(|t| t.routes != all_routes).count();
 
     let mut jobs: Vec<Job> = vec![];
     // key -> (job that fetches it, index of the file within its owner target)
@@ -267,6 +359,7 @@ async fn make_plan(cli: &SyncCli, root: &Path) -> Result<Plan> {
                     waiters: vec![],
                     need: file_need(f),
                     name: format!("f-{:08x}-{}", f.crc32, f.size),
+                    routes: t.routes,
                 });
                 to_download += f.size;
             }
@@ -303,6 +396,7 @@ async fn make_plan(cli: &SyncCli, root: &Path) -> Result<Plan> {
                 waiters: own_waiters,
                 need,
                 name: format!("b-{}", sanitize(&t.label)),
+                routes: t.routes,
             });
         }
         t.remaining = remaining;
@@ -316,6 +410,7 @@ async fn make_plan(cli: &SyncCli, root: &Path) -> Result<Plan> {
         to_download,
         to_link,
         complete_targets,
+        partial_targets,
     })
 }
 
@@ -818,9 +913,11 @@ async fn mover(shared: Arc<Shared>, rx: MoveRx) {
     }
 }
 
+/// Downloads the queued jobs that `route` (a single bit) can fetch, through `client`.
 async fn worker(
     shared: Arc<Shared>,
     client: Arc<NuClient>,
+    route: Routes,
     moves: mpsc::UnboundedSender<MoveTask>,
 ) {
     loop {
@@ -829,9 +926,10 @@ async fn worker(
         }
         let jid = {
             let mut st = shared.state.lock().unwrap();
-            let Some(jid) = st.queue.pop_front() else {
+            let Some(pos) = st.queue.iter().position(|&j| st.jobs[j].routes & route != 0) else {
                 return;
             };
+            let jid = st.queue.remove(pos).expect("found above");
             st.active += 1;
             jid
         };
@@ -897,6 +995,12 @@ fn report(plan: &Plan, root: &Path) -> Option<u64> {
         plan.jobs.len(),
         free.map_or_else(|| "?".to_owned(), |f| gb(f).to_string()),
     );
+    if plan.partial_targets > 0 {
+        eprintln!(
+            "plan: {} of those versions are listed by only some proxies, and download only through them",
+            plan.partial_targets,
+        );
+    }
 
     free
 }
@@ -1046,18 +1150,14 @@ pub async fn run(cli: &SyncCli) -> Result<()> {
         movers.spawn(mover(shared.clone(), move_rx.clone()));
     }
 
-    // One client per worker, each through its own proxy when there are proxies.
+    // One client per worker, each through its own route. At least one worker per
+    // route, so nothing only one proxy lists is left without a worker to fetch it.
+    let routes = routes(cli)?;
     let mut set = JoinSet::new();
-    for i in 0..cli.workers.max(1) {
-        let proxies: Vec<String> = cli
-            .network
-            .proxy
-            .get(i % cli.network.proxy.len().max(1))
-            .cloned()
-            .into_iter()
-            .collect();
-        let client = Arc::new(build_client(&cli.network, proxies)?);
-        set.spawn(worker(shared.clone(), client, move_tx.clone()));
+    for i in 0..cli.workers.max(routes.len()) {
+        let ri = i % routes.len();
+        let client = Arc::new(build_client(&cli.network, routes[ri].clone())?);
+        set.spawn(worker(shared.clone(), client, 1 << ri, move_tx.clone()));
     }
     // The movers stop once the workers (the other senders) are done and it is empty.
     drop(move_tx);

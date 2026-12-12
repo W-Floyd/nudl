@@ -85,8 +85,9 @@ async fn prepare_client(
     brand: Brand,
     region: Option<&str>,
     network: &NetworkGroup,
+    proxies: Vec<String>,
 ) -> Result<(NuClient, String, String)> {
-    let client = build_client(network, network.proxy.clone())?;
+    let client = build_client(network, proxies)?;
 
     let (autodetected, region) = match region {
         Some(r) => (false, r.to_owned()),
@@ -170,7 +171,7 @@ fn completion_main(cli: &CompletionCli) -> Result<()> {
 
 async fn list_subcommand(cli: &ListCli) -> Result<()> {
     let (client, region, guid) =
-        prepare_client(cli.family.brand, cli.family.region.as_deref(), &cli.network).await?;
+        prepare_client(cli.family.brand, cli.family.region.as_deref(), &cli.network, cli.network.proxy.clone()).await?;
     let brand = cli.family.brand.as_code_str();
     let selectors = cli.selector.to_selectors();
 
@@ -253,7 +254,7 @@ async fn list_subcommand(cli: &ListCli) -> Result<()> {
 
 async fn download_subcommand(cli: &DownloadCli, bars: MultiProgress) -> Result<()> {
     let (client, region, guid) =
-        prepare_client(cli.family.brand, cli.family.region.as_deref(), &cli.network).await?;
+        prepare_client(cli.family.brand, cli.family.region.as_deref(), &cli.network, cli.network.proxy.clone()).await?;
 
     let cars = client
         .get_cars(&region, &guid, cli.family.brand.as_code_str())

@@ -625,6 +625,10 @@ pub struct NuClient {
     /// One client per proxy, or a single direct client.
     clients: Vec<Client>,
     cache: Option<Cache>,
+    /// Added to car list cache keys by a client bound to one proxy, since proxies in
+    /// different countries can be offered different lists. A hash, so credentials in
+    /// the URL never reach the cache directory.
+    list_tag: String,
 }
 
 /// Where the next request goes among the proxies. Shared by every client in the
@@ -666,9 +670,15 @@ impl NuClient {
                 .collect::<Result<_>>()?
         };
 
+        let list_tag = match options.proxies.as_slice() {
+            [p] => format!("-p{:08x}", crc32fast::hash(p.as_bytes())),
+            _ => String::new(),
+        };
+
         Ok(Self {
             clients,
             cache: options.cache.clone(),
+            list_tag,
         })
     }
 
@@ -725,7 +735,11 @@ impl NuClient {
     pub fn has_cached_cars(&self, region: &str, brand: &str) -> bool {
         self.cache
             .as_ref()
-            .is_some_and(|c| c.read(&format!("cars-{region}-{brand}.json"), c.list_ttl).is_some())
+            .is_some_and(|c| c.read(&self.cars_key(region, brand), c.list_ttl).is_some())
+    }
+
+    fn cars_key(&self, region: &str, brand: &str) -> String {
+        format!("cars-{region}-{brand}{}.json", self.list_tag)
     }
 
     async fn exec<T: Debug + DeserializeOwned>(request: RequestBuilder) -> Result<T> {
@@ -814,7 +828,7 @@ impl NuClient {
                 .post(&url)
                 .header(header::AUTHORIZATION, authorization.to_string())
                 .json(&request_json),
-            &format!("cars-{region}-{brand}.json"),
+            &self.cars_key(region, brand),
             false,
         )
         .await

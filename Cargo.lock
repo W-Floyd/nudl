@@ -991,7 +991,7 @@ dependencies = [
 
 [[package]]
 name = "nudl"
-version = "1.4.0-fork.15"
+version = "1.4.0-fork.16"
 dependencies = [
  "aes",
  "anstyle-progress",
@@ -2309,7 +2309,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xtask"
-version = "1.4.0-fork.15"
+version = "1.4.0-fork.16"
 dependencies = [
  "anyhow",
  "regex",
