@@ -281,7 +281,7 @@ async fn fetch_retrying(client: &NuClient, file: &File, path: &Path, retries: u8
 /// Model families by brand. Mobis lists models alone (`EV6 ME (CV1)`), never whose they are.
 /// A model Mobis adds that none of these starts gets no brand until it is added here.
 const FAMILIES: &[(&str, &str)] = &[
-    ("ALCAZAR", "hyundai"), ("AVANTE", "hyundai"), ("AZERA", "hyundai"), ("BAYON", "hyundai"),
+    ("AEROCITY", "hyundai"), ("ALCAZAR", "hyundai"), ("AVANTE", "hyundai"), ("AZERA", "hyundai"), ("BAYON", "hyundai"),
     ("CASPER", "hyundai"), ("COUNTY", "hyundai"), ("CRETA", "hyundai"), ("ELANTRA", "hyundai"),
     ("ELECTRIC BUS", "hyundai"), ("EXTER", "hyundai"), ("GRAND I10", "hyundai"), ("GRANDEUR", "hyundai"),
     ("HB20", "hyundai"), ("HEAVY-DUTY TRK", "hyundai"), ("I10", "hyundai"), ("I20", "hyundai"),
@@ -431,6 +431,7 @@ mod tests {
             ("HEAVY-DUTY TRK FCEV (QZFC)", "hyundai"),
             ("G70 SHOOTING BRAKE BR (IK SB)", "genesis"),
             ("K3 MEXICO (BL7m)", "kia"),
+            ("AEROCITY L/DECK (CYEV L/DECK)", "hyundai"),
             ("K30 (XX)", ""),
             ("TY (TY)", ""),
         ] {
