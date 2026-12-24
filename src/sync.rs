@@ -36,7 +36,7 @@ use crate::{
 };
 
 const REGIONS: &[&str] = &[
-    "BR", "CA", "EU", "ID", "IN", "JP", "KR", "ME", "NZ", "RU", "SG", "TR", "US",
+    "AU", "BR", "CA", "EU", "ID", "IN", "JP", "KR", "ME", "MX", "NZ", "RU", "SG", "TR", "US",
 ];
 const GIB: u64 = 1 << 30;
 /// Depth of `<brand>/<region>/<model id>/<version>` below the archive root.
