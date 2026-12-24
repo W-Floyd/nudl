@@ -769,14 +769,15 @@ struct MoveTask {
 }
 
 /// Move everything under `stage` into `dest`, each file through `<name>.part` so an
-/// interruption never leaves a short file at the final name.
+/// interruption never leaves a short file at the final name. `dest` may not exist yet:
+/// `prepare` makes the version directories beside the downloads, and a small one can win.
 fn move_tree(stage: &Path, dest: &Path) -> Result<()> {
+    fs::create_dir_all(dest).with_context(|| format!("Failed to create {dest:?}"))?;
     for entry in fs::read_dir(stage)? {
         let entry = entry?;
         let (path, target) = (entry.path(), dest.join(entry.file_name()));
 
         if entry.file_type()?.is_dir() {
-            fs::create_dir_all(&target)?;
             move_tree(&path, &target)?;
             let _ = fs::remove_dir(&path);
         } else {
@@ -1270,4 +1271,26 @@ fn wants_notices(cli: &SyncCli) -> bool {
         && cli.model.is_empty()
         && (cli.brand.is_empty() || cli.brand.iter().any(|b| matches!(b, Brand::Kia)))
         && (cli.region.is_empty() || cli.region.iter().any(|r| r.eq_ignore_ascii_case("KR")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moves_into_a_version_directory_not_made_yet() {
+        let root = std::env::temp_dir().join(format!("nudl-move-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (stage, dest) = (root.join("stage"), root.join("hyundai/MX/CAR/v1"));
+        fs::create_dir_all(stage.join("sub")).unwrap();
+        fs::write(stage.join("a.json"), b"aaaa").unwrap();
+        fs::write(stage.join("sub/b.bin"), b"bbbb").unwrap();
+
+        move_tree(&stage, &dest).unwrap();
+
+        assert_eq!(fs::read(dest.join("a.json")).unwrap(), b"aaaa");
+        assert_eq!(fs::read(dest.join("sub/b.bin")).unwrap(), b"bbbb");
+        assert_eq!(fs::read_dir(&stage).unwrap().count(), 0);
+        fs::remove_dir_all(&root).unwrap();
+    }
 }
