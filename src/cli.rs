@@ -351,6 +351,9 @@ pub struct VerifyCli {
 /// file once (files shared between versions are hardlinked), and keeps the
 /// download workers busy by scheduling per file, not per version. Safe to re-run
 /// or interrupt: finished versions are marked with `.complete`, partial files resume.
+///
+/// Also keeps `<root>/.nudl-names.json`: the marketing name of every car in the listings
+/// read, whatever `--model` says. Cars no longer listed keep their last known name.
 #[derive(Debug, Args)]
 pub struct SyncCli {
     /// Archive directory. Layout: `<brand>/<region>/<model id>/<version>/`.

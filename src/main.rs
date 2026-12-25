@@ -13,6 +13,7 @@ mod link;
 mod manifest;
 mod mobis;
 mod model;
+mod names;
 mod notices;
 mod opensource;
 mod path;

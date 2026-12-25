@@ -31,7 +31,7 @@ use crate::{
     cli::{Brand, SyncCli},
     client::{self, CarInfo, FileInfo, FirmwareInfo, NuClient},
     download::{Downloader, ProgressMessage},
-    link, mobis, notices, opensource, prepare_client,
+    link, mobis, names, notices, opensource, prepare_client,
     version::VersionInfo,
 };
 
@@ -181,6 +181,7 @@ async fn make_plan(cli: &SyncCli, root: &Path) -> Result<Plan> {
     // complete never need a manifest, so count their versions here.
     let mut pending: Vec<Pending> = vec![];
     let mut settled_versions = 0;
+    let mut listed_names = names::Cars::new();
     for &brand in &brands {
         for region in &regions {
             eprint!("\rlisting {} {region}   ", brand_dir(brand));
@@ -224,6 +225,11 @@ async fn make_plan(cli: &SyncCli, root: &Path) -> Result<Plan> {
             let mut seen: HashMap<(String, Vec<String>), Option<usize>> = HashMap::new();
             for (ri, (region, cars)) in lists {
                 for car in cars {
+                    names::record(
+                        &mut listed_names,
+                        format!("{}/{region}/{}", brand_dir(brand), car.id),
+                        names::Car { name: car.name.clone(), model: car.model.clone() },
+                    );
                     if !cli.model.is_empty() && !cli.model.contains(&car.id) {
                         continue;
                     }
@@ -257,6 +263,13 @@ async fn make_plan(cli: &SyncCli, root: &Path) -> Result<Plan> {
         }
     }
     eprintln!("\r{:40}", "");
+
+    // Before the manifests, so that a failure there doesn't lose the names.
+    if !cli.plan
+        && let Err(e) = names::update(root, listed_names)
+    {
+        warn!("Car names not updated: {e:#}");
+    }
 
     // Manifests, a few at a time, each through the route whose list it came from.
     let clients = routes
