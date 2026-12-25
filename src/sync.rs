@@ -181,7 +181,7 @@ async fn make_plan(cli: &SyncCli, root: &Path) -> Result<Plan> {
     // complete never need a manifest, so count their versions here.
     let mut pending: Vec<Pending> = vec![];
     let mut settled_versions = 0;
-    let mut listed_names = names::Cars::new();
+    let mut listed_names = names::Listing::new();
     for &brand in &brands {
         for region in &regions {
             eprint!("\rlisting {} {region}   ", brand_dir(brand));
@@ -228,7 +228,8 @@ async fn make_plan(cli: &SyncCli, root: &Path) -> Result<Plan> {
                     names::record(
                         &mut listed_names,
                         format!("{}/{region}/{}", brand_dir(brand), car.id),
-                        names::Car { name: car.name.clone(), model: car.model.clone() },
+                        &names::Name { name: car.name.clone(), model: car.model.clone() },
+                        &car.versions,
                     );
                     if !cli.model.is_empty() && !cli.model.contains(&car.id) {
                         continue;

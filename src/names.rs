@@ -5,7 +5,8 @@
 //! `<root>/.nudl-names.json` holds what the vendor's listing calls each car, which no
 //! other file of the archive does and which can't be derived from the model ID. `nudl
 //! sync` merges every listing it reads into it, so a car keeps its last known name after
-//! the vendor withdraws it.
+//! the vendor withdraws it. A few model IDs are several cars with different firmware; those
+//! also have a name per version.
 
 use std::{
     collections::BTreeMap,
@@ -21,15 +22,35 @@ pub const FILE_NAME: &str = ".nudl-names.json";
 const FORMAT: u32 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Car {
+pub struct Name {
     /// Marketing name including the model year and model name.
     pub name: String,
     /// Model name only.
     pub model: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Car {
+    #[serde(flatten)]
+    pub name: Name,
+    /// By firmware version, only if cars with different names were listed under this ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub versions: BTreeMap<String, Name>,
+}
+
 /// By `<brand>/<region>/<model id>`.
 pub type Cars = BTreeMap<String, Car>;
+
+/// What one run's listings call a model ID.
+#[derive(Clone, Debug, Default)]
+pub struct Listed {
+    /// In the order listed, without those another route's name for the version overrides.
+    names: Vec<Name>,
+    versions: BTreeMap<String, Name>,
+}
+
+/// By `<brand>/<region>/<model id>`.
+pub type Listing = BTreeMap<String, Listed>;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Names {
@@ -53,10 +74,38 @@ pub fn path(root: &Path) -> PathBuf {
     root.join(FILE_NAME)
 }
 
-/// Add a car as listed. The first name listed for it stays, unless that was empty.
-pub fn record(listed: &mut Cars, id: String, car: Car) {
-    if listed.get(&id).is_none_or(|known| known.name.is_empty()) {
-        listed.insert(id, car);
+/// Add a car as listed. The first name listed for a version stays, unless it was empty.
+pub fn record(listing: &mut Listing, id: String, name: &Name, versions: &[String]) {
+    let listed = listing.entry(id).or_default();
+    let mut used = listed.names.is_empty();
+    for version in versions {
+        if listed.versions.get(version).is_none_or(|known| known.name.is_empty()) {
+            listed.versions.insert(version.clone(), name.clone());
+            used = true;
+        }
+    }
+    if used {
+        listed.names.push(name.clone());
+    }
+}
+
+impl Listed {
+    fn named(&self) -> impl Iterator<Item = &Name> {
+        self.names.iter().filter(|n| !n.name.is_empty())
+    }
+
+    /// Whether cars with different names share the ID.
+    fn is_shared(&self) -> bool {
+        self.named().zip(self.named().skip(1)).any(|(a, b)| a.name != b.name)
+    }
+
+    /// The name for the ID as a whole: `known` while it is still listed, so that it doesn't
+    /// depend on the vendor's order, else the first.
+    fn pick(&self, known: &Name) -> Option<&Name> {
+        self.named()
+            .find(|n| *n == known)
+            .or_else(|| self.named().find(|n| n.name == known.name))
+            .or_else(|| self.named().next())
     }
 }
 
@@ -77,11 +126,24 @@ impl Names {
         Ok(names)
     }
 
-    /// Take over newly listed names, keeping cars not listed and names listed as empty.
-    fn merge(&mut self, listed: Cars) {
-        for (id, car) in listed {
-            if !car.name.is_empty() || !self.cars.contains_key(&id) {
-                self.cars.insert(id, car);
+    /// Take over newly listed names, keeping what is not listed or listed as empty.
+    fn merge(&mut self, listing: Listing) {
+        for (id, listed) in listing {
+            let car = self.cars.entry(id).or_insert_with(|| Car {
+                name: listed.names[0].clone(),
+                versions: BTreeMap::new(),
+            });
+            if let Some(name) = listed.pick(&car.name) {
+                car.name = name.clone();
+            }
+            // Once an ID has versions they are looked up first, so they must stay current
+            // even when only one of its cars is still listed.
+            if listed.is_shared() || !car.versions.is_empty() {
+                for (version, name) in listed.versions {
+                    if !name.name.is_empty() || !car.versions.contains_key(&version) {
+                        car.versions.insert(version, name);
+                    }
+                }
             }
         }
     }
@@ -105,10 +167,10 @@ impl Names {
 
 /// Merge listed cars into the names file. It is only written if a car changed, since
 /// readers reload it by its modification time.
-pub fn update(root: &Path, listed: Cars) -> Result<()> {
+pub fn update(root: &Path, listing: Listing) -> Result<()> {
     let mut names = Names::load(root)?;
     let before = names.cars.clone();
-    names.merge(listed);
+    names.merge(listing);
     if names.cars == before {
         return Ok(());
     }
@@ -129,28 +191,124 @@ mod tests {
         dir
     }
 
-    fn cars(list: &[(&str, &str, &str)]) -> Cars {
-        let mut cars = Cars::new();
+    /// Each car with one version, `v1`, so later rows for an ID are another route's.
+    fn cars(list: &[(&str, &str, &str)]) -> Listing {
+        let mut listing = Listing::new();
         for &(id, name, model) in list {
-            record(&mut cars, id.to_owned(), Car { name: name.to_owned(), model: model.to_owned() });
+            add(&mut listing, id, name, model, &["v1"]);
         }
-        cars
+        listing
+    }
+
+    fn add(listing: &mut Listing, id: &str, name: &str, model: &str, versions: &[&str]) {
+        let versions: Vec<String> = versions.iter().map(|v| (*v).to_owned()).collect();
+        record(listing, id.to_owned(), &Name { name: name.to_owned(), model: model.to_owned() }, &versions);
+    }
+
+    /// Listings of `kia/TR/EV4_TUR`, as (name, versions); the model is the same as the name.
+    fn ev4(list: &[(&str, &[&str])]) -> Listing {
+        let mut listing = Listing::new();
+        for &(name, versions) in list {
+            add(&mut listing, "kia/TR/EV4_TUR", name, name, versions);
+        }
+        listing
     }
 
     fn flat(cars: &Cars) -> Vec<(&str, &str, &str)> {
-        cars.iter().map(|(id, c)| (id.as_str(), c.name.as_str(), c.model.as_str())).collect()
+        cars.iter()
+            .map(|(id, c)| {
+                assert!(c.versions.is_empty(), "{id} has one name");
+                (id.as_str(), c.name.name.as_str(), c.name.model.as_str())
+            })
+            .collect()
+    }
+
+    /// The file from `cars` on, without whitespace between tokens.
+    fn cars_json(root: &Path) -> String {
+        let text = fs::read_to_string(path(root)).unwrap();
+        text.split_once("\"cars\": ").unwrap().1.lines().map(str::trim).collect()
     }
 
     #[test]
     fn first_listed_name_wins_unless_empty() {
-        let listed = cars(&[
+        let root = temp();
+        update(&root, cars(&[
             ("kia/US/A", "First", "A"),
             ("kia/US/A", "Second", "A2"),
             ("kia/US/B", "", "B"),
             ("kia/US/B", "Named", "B"),
             ("kia/US/B", "", "B"),
-        ]);
-        assert_eq!(flat(&listed), [("kia/US/A", "First", "A"), ("kia/US/B", "Named", "B")]);
+        ]))
+        .unwrap();
+        assert_eq!(
+            flat(&Names::load(&root).unwrap().cars),
+            [("kia/US/A", "First", "A"), ("kia/US/B", "Named", "B")]
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn cars_sharing_an_id_are_named_by_version() {
+        const F1: &str = "263C.CT1.TUR.ccNC.001.002.260312";
+        const E1: &str = "263C.CT1E.TUR.ccNC.001.002.260312";
+        const BOTH: &str = r#"{"kia/TR/EV4_TUR": {"name": "EV4 FASTBACK","model": "EV4 FASTBACK","versions": {"263C.CT1.TUR.ccNC.001.002.260312": {"name": "EV4 FASTBACK","model": "EV4 FASTBACK"},"263C.CT1E.TUR.ccNC.001.002.260312": {"name": "EV4","model": "EV4"}}}}}"#;
+
+        // Each step is a run on the file the last one left: (what, listed, cars on disk).
+        type Step<'a> = (&'a str, &'a [(&'a str, &'a [&'a str])], &'a str);
+        let runs: &[&[Step]] = &[
+            &[
+                ("both", &[("EV4 FASTBACK", &[F1]), ("EV4", &[E1])], BOTH),
+                ("other order", &[("EV4", &[E1]), ("EV4 FASTBACK", &[F1])], BOTH),
+                ("empty names", &[("", &[E1]), ("", &[F1])], BOTH),
+                (
+                    "later versions, the old ones withdrawn",
+                    &[("EV4", &["E2"]), ("EV4 FASTBACK", &["F2"])],
+                    r#"{"kia/TR/EV4_TUR": {"name": "EV4 FASTBACK","model": "EV4 FASTBACK","versions": {"263C.CT1.TUR.ccNC.001.002.260312": {"name": "EV4 FASTBACK","model": "EV4 FASTBACK"},"263C.CT1E.TUR.ccNC.001.002.260312": {"name": "EV4","model": "EV4"},"E2": {"name": "EV4","model": "EV4"},"F2": {"name": "EV4 FASTBACK","model": "EV4 FASTBACK"}}}}}"#,
+                ),
+            ],
+            &[
+                ("one car", &[("A", &["1"])], r#"{"kia/TR/EV4_TUR": {"name": "A","model": "A"}}}"#),
+                (
+                    "a second joins, listed first",
+                    &[("B", &["2"]), ("A", &["1"])],
+                    r#"{"kia/TR/EV4_TUR": {"name": "A","model": "A","versions": {"1": {"name": "A","model": "A"},"2": {"name": "B","model": "B"}}}}}"#,
+                ),
+                (
+                    "only the second is left, renamed and with a new version",
+                    &[("C", &["2", "3"])],
+                    r#"{"kia/TR/EV4_TUR": {"name": "C","model": "C","versions": {"1": {"name": "A","model": "A"},"2": {"name": "C","model": "C"},"3": {"name": "C","model": "C"}}}}}"#,
+                ),
+            ],
+            &[(
+                "two routes disagree on a version",
+                &[("A", &["1"]), ("B", &["1"])],
+                r#"{"kia/TR/EV4_TUR": {"name": "A","model": "A"}}}"#,
+            )],
+            &[(
+                "two routes disagree on a version of a shared ID",
+                &[("A", &["1"]), ("B", &["2"]), ("X", &["1"]), ("B", &["2"])],
+                r#"{"kia/TR/EV4_TUR": {"name": "A","model": "A","versions": {"1": {"name": "A","model": "A"},"2": {"name": "B","model": "B"}}}}}"#,
+            )],
+            &[(
+                "one name, several versions and routes",
+                &[("A", &["1", "2"]), ("A", &["3"]), ("", &["4"])],
+                r#"{"kia/TR/EV4_TUR": {"name": "A","model": "A"}}}"#,
+            )],
+        ];
+        let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        for steps in runs {
+            let root = temp();
+            let mut before = String::new();
+            for (what, listed, expected) in *steps {
+                update(&root, ev4(listed)).unwrap();
+                assert_eq!(cars_json(&root), *expected, "{what}");
+                let modified = fs::metadata(path(&root)).unwrap().modified().unwrap();
+                assert_eq!(modified == old, before == *expected, "{what}: written only if changed");
+                fs::File::options().write(true).open(path(&root)).unwrap().set_modified(old).unwrap();
+                (*expected).clone_into(&mut before);
+            }
+            fs::remove_dir_all(&root).unwrap();
+        }
     }
 
     #[test]
@@ -194,7 +352,7 @@ mod tests {
         let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
         fs::File::options().write(true).open(path(&root)).unwrap().set_modified(time).unwrap();
 
-        for again in [listed, cars(&[("kia/US/A", "2025 A", "A")]), Cars::new()] {
+        for again in [listed, cars(&[("kia/US/A", "2025 A", "A")]), Listing::new()] {
             update(&root, again).unwrap();
             assert_eq!(fs::read_to_string(path(&root)).unwrap(), text);
             assert_eq!(fs::metadata(path(&root)).unwrap().modified().unwrap(), time);
@@ -206,7 +364,7 @@ mod tests {
     fn missing_file_is_empty() {
         let root = temp();
         assert_eq!(flat(&Names::load(&root).unwrap().cars), []);
-        update(&root, Cars::new()).unwrap();
+        update(&root, Listing::new()).unwrap();
         assert!(!path(&root).exists(), "nothing to record");
         fs::remove_dir_all(&root).unwrap();
     }
